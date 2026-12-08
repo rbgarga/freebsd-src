@@ -223,6 +223,8 @@ static ACPI_STATUS	EcSpaceHandler(UINT32 Function,
 static ACPI_STATUS	EcWaitEvent(struct acpi_ec_softc *sc, EC_EVENT Event,
 				u_int gen_count);
 static ACPI_STATUS	EcCommand(struct acpi_ec_softc *sc, EC_COMMAND cmd);
+static ACPI_STATUS	EcBurstEnable(struct acpi_ec_softc *sc);
+static void		EcBurstDisable(struct acpi_ec_softc *sc);
 static ACPI_STATUS	EcRead(struct acpi_ec_softc *sc, UINT8 Address,
 				UINT8 *Data);
 static ACPI_STATUS	EcWrite(struct acpi_ec_softc *sc, UINT8 Address,
@@ -774,6 +776,7 @@ EcSpaceHandler(UINT32 Function, ACPI_PHYSICAL_ADDRESS Address, UINT32 Width,
     ACPI_PHYSICAL_ADDRESS	EcAddr;
     UINT8			*EcData;
     ACPI_STATUS			Status;
+    bool			burst;
 
     ACPI_FUNCTION_TRACE_U32((char *)(uintptr_t)__func__, (UINT32)Address);
 
@@ -802,13 +805,9 @@ EcSpaceHandler(UINT32 Function, ACPI_PHYSICAL_ADDRESS Address, UINT32 Width,
 	return_ACPI_STATUS (Status);
 
     /* If we can't start burst mode, continue anyway. */
-    Status = EcCommand(sc, EC_COMMAND_BURST_ENABLE);
-    if (ACPI_SUCCESS(Status)) {
-	if (EC_GET_DATA(sc) == EC_BURST_ACK) {
-	    CTR0(KTR_ACPI, "ec burst enabled");
-	    sc->ec_burstactive = TRUE;
-	}
-    }
+    burst = ec_burst_mode != 0;
+    if (burst)
+	(void)EcBurstEnable(sc);
 
     /* Perform the transaction(s), based on Width. */
     EcAddr = Address;
@@ -830,11 +829,8 @@ EcSpaceHandler(UINT32 Function, ACPI_PHYSICAL_ADDRESS Address, UINT32 Width,
 	EcData++;
     } while (EcAddr < Address + Width / 8);
 
-    if (sc->ec_burstactive) {
-	sc->ec_burstactive = FALSE;
-	if (ACPI_SUCCESS(EcCommand(sc, EC_COMMAND_BURST_DISABLE)))
-	    CTR0(KTR_ACPI, "ec disabled burst ok");
-    }
+    if (burst)
+	EcBurstDisable(sc);
 
     EcUnlock(sc);
     return_ACPI_STATUS (Status);
@@ -922,14 +918,10 @@ EcCommand(struct acpi_ec_softc *sc, EC_COMMAND cmd)
 {
     ACPI_STATUS	status;
     EC_EVENT	event;
-    EC_STATUS	ec_status;
     u_int	gen_count;
+    UINT8	stale __unused;
 
     ACPI_SERIAL_ASSERT(ec);
-
-    /* Don't use burst mode if user disabled it. */
-    if (!ec_burst_mode && cmd == EC_COMMAND_BURST_ENABLE)
-	return (AE_ERROR);
 
     /* Decide what to wait for based on command type. */
     switch (cmd) {
@@ -955,21 +947,73 @@ EcCommand(struct acpi_ec_softc *sc, EC_COMMAND cmd)
     if (ACPI_FAILURE(status))
 	return (status);
 
+    /*
+     * No transaction is in progress, since we hold the EC lock, so a full
+     * output buffer holds a stale byte, e.g. the late answer to a command
+     * that timed out.  Discard it, or it would be taken for the answer to
+     * this command.
+     */
+    if ((EC_GET_CSR(sc) & EC_FLAG_OUTPUT_BUFFER) != 0) {
+	stale = EC_GET_DATA(sc);
+	CTR2(KTR_ACPI, "ec discarded stale byte %#x before command %#x",
+	    stale, cmd);
+    }
+
     /* Run the command and wait for the chosen event. */
     CTR1(KTR_ACPI, "ec running command %#x", cmd);
     gen_count = sc->ec_gencount;
     EC_SET_CSR(sc, cmd);
     status = EcWaitEvent(sc, event, gen_count);
-    if (ACPI_SUCCESS(status)) {
-	/* If we succeeded, burst flag should now be present. */
-	if (cmd == EC_COMMAND_BURST_ENABLE) {
-	    ec_status = EC_GET_CSR(sc);
-	    if ((ec_status & EC_FLAG_BURST_MODE) == 0)
-		status = AE_ERROR;
-	}
-    } else
+    if (ACPI_FAILURE(status))
 	device_printf(sc->ec_dev, "EcCommand: no response to %#x\n", cmd);
     return (status);
+}
+
+/*
+ * Enter burst mode (ACPI 12.3.3).  The acknowledge byte is always read, so
+ * it is never taken for the data of the next read, and it alone tells
+ * whether the EC entered burst mode: the BURST status flag is not reliable
+ * at this point, since the EC may leave burst mode on its own at any time
+ * (ACPI 12.3.3), even before the flag is sampled.
+ *
+ * Callers must call EcBurstDisable() after any attempt, successful or not,
+ * since the EC may have entered burst mode even if the acknowledge was not
+ * seen.
+ */
+static ACPI_STATUS
+EcBurstEnable(struct acpi_ec_softc *sc)
+{
+    ACPI_STATUS	status;
+    UINT8	ack;
+
+    ACPI_SERIAL_ASSERT(ec);
+
+    status = EcCommand(sc, EC_COMMAND_BURST_ENABLE);
+    if (ACPI_FAILURE(status))
+	return (status);
+    ack = EC_GET_DATA(sc);
+    if (ack != EC_BURST_ACK) {
+	CTR1(KTR_ACPI, "ec burst enable: unexpected ack %#x", ack);
+	return (AE_ERROR);
+    }
+    CTR0(KTR_ACPI, "ec burst enabled");
+    sc->ec_burstactive = TRUE;
+    return (AE_OK);
+}
+
+/*
+ * Leave burst mode (ACPI 12.3.4), unless the EC already left it on its own.
+ */
+static void
+EcBurstDisable(struct acpi_ec_softc *sc)
+{
+
+    ACPI_SERIAL_ASSERT(ec);
+
+    sc->ec_burstactive = FALSE;
+    if ((EC_GET_CSR(sc) & EC_FLAG_BURST_MODE) != 0 &&
+	ACPI_SUCCESS(EcCommand(sc, EC_COMMAND_BURST_DISABLE)))
+	CTR0(KTR_ACPI, "ec disabled burst ok");
 }
 
 static ACPI_STATUS
