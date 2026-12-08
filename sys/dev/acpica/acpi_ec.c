@@ -135,6 +135,8 @@ struct acpi_ec_softc {
     int			ec_uid;
     ACPI_HANDLE		ec_gpehandle;
     UINT8		ec_gpebit;
+    bool		ec_gpe_installed;	/* GPE handler installed */
+    ACPI_HANDLE		ec_space_handle;	/* space handler scope */
 
     int			ec_data_rid;
     struct resource	*ec_data_res;
@@ -176,6 +178,12 @@ struct acpi_ec_softc {
 	 ((status) & EC_FLAG_INPUT_BUFFER) == 0))
 
 ACPI_SERIAL_DECL(ec, "ACPI embedded controller");
+
+/*
+ * The EC whose address space handler is installed at the namespace root.
+ * Only accessed from attach, under the bus topology lock.
+ */
+static struct acpi_ec_softc *ec_root_sc;
 
 static SYSCTL_NODE(_debug_acpi, OID_AUTO, ec,
     CTLFLAG_RD | CTLFLAG_MPSAFE, NULL,
@@ -515,18 +523,46 @@ acpi_ec_attach(device_t dev)
 		      acpi_name(sc->ec_handle), AcpiFormatException(Status));
 	goto error;
     }
+    sc->ec_gpe_installed = true;
 
     /*
-     * Install address space handler
+     * Install the address space handler.  Firmware may declare
+     * EmbeddedControl regions outside the EC device (e.g. \_SB.UBTC.ECSI,
+     * the UCSI mailbox doorbell on ThinkPads), so, as Linux does, install
+     * the handler of the first EC at the namespace root to serve them too.
+     * Any other EC, or the first one if the root already has a handler for
+     * this space, only serves its own scope.
+     *
+     * Run _REG only for the regions in the EC scope, including an "orphan"
+     * _REG of the EC device, as before the handler moved to the root.  _REG
+     * of devices outside that scope, which may not even be present, is not
+     * run: their regions had no handler at all before.
      */
     ACPI_DEBUG_PRINT((ACPI_DB_RESOURCES, "attaching address space handler\n"));
-    Status = AcpiInstallAddressSpaceHandler(sc->ec_handle, ACPI_ADR_SPACE_EC,
-		&EcSpaceHandler, &EcSpaceSetup, sc);
+    Status = AE_ALREADY_EXISTS;
+    if (ec_root_sc == NULL) {
+	Status = AcpiInstallAddressSpaceHandlerNo_Reg(ACPI_ROOT_OBJECT,
+		    ACPI_ADR_SPACE_EC, &EcSpaceHandler, &EcSpaceSetup, sc);
+	if (ACPI_SUCCESS(Status)) {
+	    sc->ec_space_handle = ACPI_ROOT_OBJECT;
+	    ec_root_sc = sc;
+	}
+    }
+    if (Status == AE_ALREADY_EXISTS) {
+	Status = AcpiInstallAddressSpaceHandlerNo_Reg(sc->ec_handle,
+		    ACPI_ADR_SPACE_EC, &EcSpaceHandler, &EcSpaceSetup, sc);
+	if (ACPI_SUCCESS(Status))
+	    sc->ec_space_handle = sc->ec_handle;
+    }
     if (ACPI_FAILURE(Status)) {
 	device_printf(dev, "can't install address space handler for %s - %s\n",
 		      acpi_name(sc->ec_handle), AcpiFormatException(Status));
 	goto error;
     }
+    Status = AcpiExecuteRegMethods(sc->ec_handle, ACPI_ADR_SPACE_EC);
+    if (ACPI_FAILURE(Status))
+	device_printf(dev, "can't run _REG methods for %s - %s\n",
+		      acpi_name(sc->ec_handle), AcpiFormatException(Status));
 
     /* Enable runtime GPEs for the handler. */
     Status = AcpiEnableGpe(sc->ec_gpehandle, sc->ec_gpebit);
@@ -540,9 +576,19 @@ acpi_ec_attach(device_t dev)
     return (0);
 
 error:
-    AcpiRemoveGpeHandler(sc->ec_gpehandle, sc->ec_gpebit, EcGpeHandler);
-    AcpiRemoveAddressSpaceHandler(sc->ec_handle, ACPI_ADR_SPACE_EC,
-	EcSpaceHandler);
+    /*
+     * Only remove the handlers this instance installed: ACPICA matches them
+     * by function, so it would otherwise remove those of another acpi_ec
+     * instance.
+     */
+    if (sc->ec_gpe_installed)
+	AcpiRemoveGpeHandler(sc->ec_gpehandle, sc->ec_gpebit, EcGpeHandler);
+    if (sc->ec_space_handle != NULL) {
+	AcpiRemoveAddressSpaceHandler(sc->ec_space_handle, ACPI_ADR_SPACE_EC,
+	    EcSpaceHandler);
+	if (ec_root_sc == sc)
+	    ec_root_sc = NULL;
+    }
     if (sc->ec_csr_res)
 	bus_release_resource(sc->ec_dev, SYS_RES_IOPORT, sc->ec_csr_rid,
 			     sc->ec_csr_res);
