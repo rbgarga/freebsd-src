@@ -185,6 +185,10 @@ SYSCTL_INT(_debug_acpi_ec, OID_AUTO, burst, CTLFLAG_RWTUN, &ec_burst_mode, 0,
 static int	ec_polled_mode;
 SYSCTL_INT(_debug_acpi_ec, OID_AUTO, polled, CTLFLAG_RWTUN, &ec_polled_mode, 0,
     "Force use of polled mode (only if interrupt mode doesn't work)");
+static int	ec_resume_burst = 1;
+SYSCTL_INT(_debug_acpi_ec, OID_AUTO, resume_burst, CTLFLAG_RWTUN,
+    &ec_resume_burst, 0,
+    "Enter and leave burst mode on resume to re-arm EC events");
 static int	ec_timeout = EC_TIMEOUT;
 SYSCTL_INT(_debug_acpi_ec, OID_AUTO, timeout, CTLFLAG_RWTUN, &ec_timeout,
     EC_TIMEOUT, "Total time spent waiting for a response (poll+sleep)");
@@ -562,6 +566,22 @@ acpi_ec_resume(device_t dev)
     struct acpi_ec_softc	*sc;
 
     sc = device_get_softc(dev);
+
+    /*
+     * Some ECs (e.g. ThinkPad E14 Gen 2) stop raising SCIs after a wake
+     * from S3, for both query events and command completion, until they
+     * get a burst enable (BE_EC) command.  Linux handles them with no
+     * special case: from its suspend_noirq hook until resume_noirq, which
+     * includes _WAK, it busy-polls the EC and wraps each transaction in
+     * BE_EC/BD_EC, so the first commands the EC gets on wake start with
+     * BE_EC.  Do the same here once, still polled, since ec_suspending is
+     * set and the EC GPE is not handled yet.
+     */
+    if (ec_resume_burst && ACPI_SUCCESS(EcLock(sc))) {
+	if (ACPI_SUCCESS(EcBurstEnable(sc)))
+	    EcBurstDisable(sc);
+	EcUnlock(sc);
+    }
     sc->ec_suspending = FALSE;
     return (0);
 }
