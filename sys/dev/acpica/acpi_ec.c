@@ -656,7 +656,7 @@ EcCheckStatus(struct acpi_ec_softc *sc, const char *msg, EC_EVENT event)
 }
 
 static void
-EcGpeQueryHandlerSub(struct acpi_ec_softc *sc)
+EcGpeQueryHandlerSub(struct acpi_ec_softc *sc, bool first)
 {
     UINT8			Data;
     ACPI_STATUS			Status;
@@ -670,6 +670,22 @@ EcGpeQueryHandlerSub(struct acpi_ec_softc *sc)
     if (ACPI_FAILURE(Status)) {
 	device_printf(sc->ec_dev, "GpeQuery lock error: %s\n",
 	    AcpiFormatException(Status));
+	return;
+    }
+
+    /*
+     * The first query of a run answers the SCI_EVT seen by EcGpeHandler(),
+     * so it is always sent.  Any other one runs because more GPEs with
+     * SCI_EVT set arrived in the meantime, including the GPEs raised by the
+     * previous QR_EC transaction itself before the EC cleared SCI_EVT.  Only
+     * send those if an event is still pending (SCI_EVT, ACPI 12.2.1): some
+     * ECs, e.g. on the ThinkPad E14 Gen 2, do not answer a QR_EC at all
+     * when no event is pending, instead of returning 0, and each such query
+     * then fails after two EcCommand() timeouts.
+     */
+    if (!first && (EC_GET_CSR(sc) & EC_EVENT_SCI) == 0) {
+	CTR0(KTR_ACPI, "ec query skipped, no event pending");
+	EcUnlock(sc);
 	return;
     }
 
@@ -723,15 +739,18 @@ EcGpeQueryHandler(void *Context)
 {
     struct acpi_ec_softc *sc = (struct acpi_ec_softc *)Context;
     int pending;
+    bool first;
 
     KASSERT(Context != NULL, ("EcGpeQueryHandler called with NULL"));
 
+    first = true;
     do {
 	/* Read the current pending count */
 	pending = atomic_load_acq_int(&sc->ec_sci_pend);
 
 	/* Call GPE handler function */
-	EcGpeQueryHandlerSub(sc);
+	EcGpeQueryHandlerSub(sc, first);
+	first = false;
 
 	/*
 	 * Try to reset the pending count to zero. If this fails we
