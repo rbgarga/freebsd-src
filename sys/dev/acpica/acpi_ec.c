@@ -152,6 +152,8 @@ struct acpi_ec_softc {
     int			ec_sci_pend;
     volatile u_int	ec_gencount;
     int			ec_suspending;
+    bool		ec_fw_sleep;		/* suspending to S3/S4 */
+    bool		ec_resume_burst_off;	/* resume BE_EC failed */
 };
 
 /*
@@ -185,6 +187,10 @@ SYSCTL_INT(_debug_acpi_ec, OID_AUTO, burst, CTLFLAG_RWTUN, &ec_burst_mode, 0,
 static int	ec_polled_mode;
 SYSCTL_INT(_debug_acpi_ec, OID_AUTO, polled, CTLFLAG_RWTUN, &ec_polled_mode, 0,
     "Force use of polled mode (only if interrupt mode doesn't work)");
+static int	ec_resume_burst = 1;
+SYSCTL_INT(_debug_acpi_ec, OID_AUTO, resume_burst, CTLFLAG_RWTUN,
+    &ec_resume_burst, 0,
+    "Enter and leave burst mode on resume from S3/S4 to re-arm EC events");
 static int	ec_timeout = EC_TIMEOUT;
 SYSCTL_INT(_debug_acpi_ec, OID_AUTO, timeout, CTLFLAG_RWTUN, &ec_timeout,
     EC_TIMEOUT, "Total time spent waiting for a response (poll+sleep)");
@@ -550,8 +556,13 @@ static int
 acpi_ec_suspend(device_t dev)
 {
     struct acpi_ec_softc	*sc;
+    struct acpi_softc		*acpi_sc;
 
     sc = device_get_softc(dev);
+    acpi_sc = acpi_device_get_parent_softc(dev);
+    sc->ec_fw_sleep = acpi_sc != NULL &&
+	(acpi_sc->acpi_stype == POWER_STYPE_FW_SUSPEND ||
+	 acpi_sc->acpi_stype == POWER_STYPE_FW_HIBERNATE);
     sc->ec_suspending = TRUE;
     return (0);
 }
@@ -560,8 +571,35 @@ static int
 acpi_ec_resume(device_t dev)
 {
     struct acpi_ec_softc	*sc;
+    ACPI_STATUS			status;
 
     sc = device_get_softc(dev);
+
+    /*
+     * Some ECs (e.g. ThinkPad E14 Gen 2) stop raising SCIs after a wake
+     * from S3, for both query events and command completion, until they
+     * get a burst enable (BE_EC) command.  Linux handles them with no
+     * special case: from its suspend_noirq hook until resume_noirq, which
+     * includes _WAK, it busy-polls the EC and wraps each transaction in
+     * BE_EC/BD_EC, so the first commands the EC gets on wake start with
+     * BE_EC.  Do the same here once, still polled, since ec_suspending is
+     * set and the EC GPE is not handled yet.
+     *
+     * Only do it after a sleep state the firmware took part in, and stop
+     * trying if the EC does not acknowledge it, so an EC that does not
+     * support burst mode costs at most one failed attempt per boot.
+     */
+    if (ec_resume_burst && sc->ec_fw_sleep && !sc->ec_resume_burst_off &&
+	ACPI_SUCCESS(EcLock(sc))) {
+	status = EcBurstEnable(sc);
+	EcBurstDisable(sc);
+	EcUnlock(sc);
+	if (ACPI_FAILURE(status)) {
+	    sc->ec_resume_burst_off = true;
+	    device_printf(dev, "burst enable on resume failed: %s, "
+		"not trying again\n", AcpiFormatException(status));
+	}
+    }
     sc->ec_suspending = FALSE;
     return (0);
 }
