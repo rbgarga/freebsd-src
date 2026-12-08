@@ -135,6 +135,7 @@ struct acpi_ec_softc {
     int			ec_uid;
     ACPI_HANDLE		ec_gpehandle;
     UINT8		ec_gpebit;
+    ACPI_HANDLE		ec_space_handle;	/* scope of our space handler */
 
     int			ec_data_rid;
     struct resource	*ec_data_res;
@@ -515,11 +516,21 @@ acpi_ec_attach(device_t dev)
     }
 
     /*
-     * Install address space handler
+     * Install the address space handler.  Firmware may declare
+     * EmbeddedControl regions outside the EC device (e.g. \_SB.UBTC.ECSI,
+     * the UCSI mailbox doorbell on ThinkPads), so, as Linux does, install
+     * the handler of the first EC at the namespace root to serve them too.
+     * Other ECs only serve their own scope.
      */
     ACPI_DEBUG_PRINT((ACPI_DB_RESOURCES, "attaching address space handler\n"));
-    Status = AcpiInstallAddressSpaceHandler(sc->ec_handle, ACPI_ADR_SPACE_EC,
-		&EcSpaceHandler, &EcSpaceSetup, sc);
+    sc->ec_space_handle = ACPI_ROOT_OBJECT;
+    Status = AcpiInstallAddressSpaceHandler(sc->ec_space_handle,
+		ACPI_ADR_SPACE_EC, &EcSpaceHandler, &EcSpaceSetup, sc);
+    if (Status == AE_ALREADY_EXISTS) {
+	sc->ec_space_handle = sc->ec_handle;
+	Status = AcpiInstallAddressSpaceHandler(sc->ec_space_handle,
+		    ACPI_ADR_SPACE_EC, &EcSpaceHandler, &EcSpaceSetup, sc);
+    }
     if (ACPI_FAILURE(Status)) {
 	device_printf(dev, "can't install address space handler for %s - %s\n",
 		      acpi_name(sc->ec_handle), AcpiFormatException(Status));
@@ -539,8 +550,9 @@ acpi_ec_attach(device_t dev)
 
 error:
     AcpiRemoveGpeHandler(sc->ec_gpehandle, sc->ec_gpebit, EcGpeHandler);
-    AcpiRemoveAddressSpaceHandler(sc->ec_handle, ACPI_ADR_SPACE_EC,
-	EcSpaceHandler);
+    if (sc->ec_space_handle != NULL)
+	AcpiRemoveAddressSpaceHandler(sc->ec_space_handle, ACPI_ADR_SPACE_EC,
+	    EcSpaceHandler);
     if (sc->ec_csr_res)
 	bus_release_resource(sc->ec_dev, SYS_RES_IOPORT, sc->ec_csr_rid,
 			     sc->ec_csr_res);
