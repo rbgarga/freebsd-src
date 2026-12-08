@@ -152,6 +152,7 @@ struct acpi_ec_softc {
     int			ec_glkhandle;
     int			ec_burstactive;
     int			ec_sci_pend;
+    volatile u_int	ec_query_busy;		/* QR_EC transaction running */
     volatile u_int	ec_gencount;
     int			ec_suspending;
     bool		ec_fw_sleep;		/* suspending to S3/S4 */
@@ -170,6 +171,13 @@ struct acpi_ec_softc {
 
 /* Total time in ms spent waiting for a response from EC. */
 #define EC_TIMEOUT	750
+
+/*
+ * Maximum number of queries run in a row for events that were not counted
+ * by EcGpeHandler(), so an EC that keeps SCI_EVT set cannot keep the query
+ * handler looping.
+ */
+#define EC_MAX_QUERY_RESCAN	32
 
 #define EVENT_READY(event, status)			\
 	(((event) == EC_EVENT_OUTPUT_BUFFER_FULL &&	\
@@ -707,7 +715,11 @@ EcCheckStatus(struct acpi_ec_softc *sc, const char *msg, EC_EVENT event)
     return (status);
 }
 
-static void
+/*
+ * Run a query (QR_EC) and the _Qxx method for the event it returns.  Return
+ * true if an event was handled.
+ */
+static bool
 EcGpeQueryHandlerSub(struct acpi_ec_softc *sc)
 {
     UINT8			Data;
@@ -722,7 +734,7 @@ EcGpeQueryHandlerSub(struct acpi_ec_softc *sc)
     if (ACPI_FAILURE(Status)) {
 	device_printf(sc->ec_dev, "GpeQuery lock error: %s\n",
 	    AcpiFormatException(Status));
-	return;
+	return (false);
     }
 
     /*
@@ -731,7 +743,18 @@ EcGpeQueryHandlerSub(struct acpi_ec_softc *sc)
      * interrupt source since we are edge-triggered.  To prevent the GPE
      * that may arise from running the query from causing another query
      * to be queued, we clear the pending flag only after running it.
+     *
+     * The QR_EC transaction raises GPEs of its own, and the EC may only
+     * clear SCI_EVT for the event being queried after it has raised some of
+     * them.  EcGpeHandler() must not take them for a new event, so it
+     * ignores SCI_EVT while ec_query_busy is set; an event that does arrive
+     * meanwhile is picked up by EcGpeQueryHandler() afterwards.
+     *
+     * Some ECs, e.g. on the ThinkPad E14 Gen 2, do not answer a QR_EC at
+     * all when no event is pending, instead of returning 0, so only retry
+     * after a timeout if an event is still pending (SCI_EVT, ACPI 12.2.1).
      */
+    atomic_store_rel_int(&sc->ec_query_busy, 1);
     for (retry = 0; retry < 2; retry++) {
 	Status = EcCommand(sc, EC_COMMAND_QUERY);
 	if (ACPI_SUCCESS(Status))
@@ -739,14 +762,13 @@ EcGpeQueryHandlerSub(struct acpi_ec_softc *sc)
 	if (ACPI_FAILURE(EcCheckStatus(sc, "retr_check",
 	    EC_EVENT_INPUT_BUFFER_EMPTY)))
 	    break;
+	if ((EC_GET_CSR(sc) & EC_EVENT_SCI) == 0) {
+	    CTR0(KTR_ACPI, "ec query not retried, no event pending");
+	    break;
+	}
     }
-    if (ACPI_FAILURE(Status)) {
-	EcUnlock(sc);
-	device_printf(sc->ec_dev, "GPE query failed: %s\n",
-	    AcpiFormatException(Status));
-	return;
-    }
-    Data = EC_GET_DATA(sc);
+    Data = ACPI_SUCCESS(Status) ? EC_GET_DATA(sc) : 0;
+    atomic_store_rel_int(&sc->ec_query_busy, 0);
 
     /*
      * We have to unlock before running the _Qxx method below since that
@@ -755,10 +777,16 @@ EcGpeQueryHandlerSub(struct acpi_ec_softc *sc)
      */
     EcUnlock(sc);
 
+    if (ACPI_FAILURE(Status)) {
+	device_printf(sc->ec_dev, "GPE query failed: %s\n",
+	    AcpiFormatException(Status));
+	return (false);
+    }
+
     /* Ignore the value for "no outstanding event". (13.3.5) */
     CTR2(KTR_ACPI, "ec query ok,%s running _Q%02X", Data ? "" : " not", Data);
     if (Data == 0)
-	return;
+	return (false);
 
     /* Evaluate _Qxx to respond to the controller. */
     snprintf(qxx, sizeof(qxx), "_Q%02X", Data);
@@ -768,22 +796,48 @@ EcGpeQueryHandlerSub(struct acpi_ec_softc *sc)
 	device_printf(sc->ec_dev, "evaluation of query method %s failed: %s\n",
 	    qxx, AcpiFormatException(Status));
     }
+    return (true);
 }
 
 static void
 EcGpeQueryHandler(void *Context)
 {
     struct acpi_ec_softc *sc = (struct acpi_ec_softc *)Context;
-    int pending;
+    int pending, rescan;
+    bool again;
 
     KASSERT(Context != NULL, ("EcGpeQueryHandler called with NULL"));
 
+    again = false;
+    rescan = 0;
     do {
 	/* Read the current pending count */
 	pending = atomic_load_acq_int(&sc->ec_sci_pend);
 
-	/* Call GPE handler function */
-	EcGpeQueryHandlerSub(sc);
+	/*
+	 * A GPE counted while the previous _Qxx method ran may have seen
+	 * SCI_EVT still set for the event just handled, so query again only
+	 * if SCI_EVT is still set.  A new event keeps it set until queried.
+	 */
+	if (again && (EC_GET_CSR(sc) & EC_EVENT_SCI) == 0) {
+	    CTR0(KTR_ACPI, "ec query skipped, no event pending");
+	    rescan = EC_MAX_QUERY_RESCAN;
+	} else if (!EcGpeQueryHandlerSub(sc))
+	    rescan = EC_MAX_QUERY_RESCAN;
+	again = true;
+
+	/*
+	 * EcGpeHandler() does not count the events that arrive while a
+	 * QR_EC transaction runs, so look for one now, unless another GPE
+	 * was counted meanwhile and the loop runs again anyway.
+	 */
+	if (rescan < EC_MAX_QUERY_RESCAN &&
+	    atomic_load_acq_int(&sc->ec_sci_pend) == pending &&
+	    (EC_GET_CSR(sc) & EC_EVENT_SCI) != 0) {
+	    CTR0(KTR_ACPI, "ec query rescan, event pending");
+	    rescan++;
+	    atomic_add_int(&sc->ec_sci_pend, 1);
+	}
 
 	/*
 	 * Try to reset the pending count to zero. If this fails we
@@ -818,10 +872,13 @@ EcGpeHandler(ACPI_HANDLE GpeDevice, UINT32 GpeNumber, void *Context)
 
     /*
      * If the EC_SCI bit of the status register is set, queue a query handler.
-     * It will run the query and _Qxx method later, under the lock.
+     * It will run the query and _Qxx method later, under the lock.  While a
+     * QR_EC transaction runs, SCI_EVT may still be set for the event being
+     * queried, so ignore it: EcGpeQueryHandler() looks at it again later.
      */
     EcStatus = EC_GET_CSR(sc);
     if ((EcStatus & EC_EVENT_SCI) &&
+	atomic_load_acq_int(&sc->ec_query_busy) == 0 &&
 	atomic_fetchadd_int(&sc->ec_sci_pend, 1) == 0) {
 	CTR0(KTR_ACPI, "ec gpe queueing query handler");
 	Status = AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, Context);
