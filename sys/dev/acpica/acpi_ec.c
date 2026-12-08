@@ -32,6 +32,7 @@
 #include <sys/kernel.h>
 #include <sys/ktr.h>
 #include <sys/bus.h>
+#include <sys/eventhandler.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
@@ -240,6 +241,7 @@ EcUnlock(struct acpi_ec_softc *sc)
 }
 
 static UINT32		EcGpeHandler(ACPI_HANDLE, UINT32, void *);
+static void		EcQueueQuery(struct acpi_ec_softc *sc);
 static ACPI_STATUS	EcSpaceSetup(ACPI_HANDLE Region, UINT32 Function,
 				void *Context, void **return_Context);
 static ACPI_STATUS	EcSpaceHandler(UINT32 Function,
@@ -259,6 +261,7 @@ static int		acpi_ec_probe(device_t dev);
 static int		acpi_ec_attach(device_t dev);
 static int		acpi_ec_suspend(device_t dev);
 static int		acpi_ec_resume(device_t dev);
+static void		acpi_ec_power_resume(void *arg, enum power_stype stype);
 static int		acpi_ec_shutdown(device_t dev);
 static int		acpi_ec_read_method(device_t dev, u_int addr,
 				UINT64 *val, int width);
@@ -584,6 +587,9 @@ acpi_ec_attach(device_t dev)
 	goto error;
     }
 
+    EVENTHANDLER_REGISTER(power_resume, acpi_ec_power_resume, sc,
+	EVENTHANDLER_PRI_ANY);
+
     ACPI_DEBUG_PRINT((ACPI_DB_RESOURCES, "acpi_ec_attach complete\n"));
     return (0);
 
@@ -670,6 +676,28 @@ acpi_ec_resume(device_t dev)
     }
     sc->ec_suspending = FALSE;
     return (0);
+}
+
+/*
+ * An event raised while the EC GPE was not handled, during sleep or the
+ * resume, may have lost its edge, and the EC may not raise another SCI for
+ * it.  Look for one once the system has resumed, as Linux does when it
+ * enables EC events again on resume.  This runs from the power_resume
+ * event, after AcpiLeaveSleepState() ran _WAK and enabled the GPEs again
+ * and after all devices resumed, so the _Qxx method runs as it would for
+ * any other event.  If a query is running, EcGpeQueryHandler() looks at
+ * SCI_EVT again once it completes.
+ */
+static void
+acpi_ec_power_resume(void *arg, enum power_stype stype __unused)
+{
+    struct acpi_ec_softc	*sc = arg;
+
+    if ((EC_GET_CSR(sc) & EC_EVENT_SCI) != 0 &&
+	atomic_load_acq_int(&sc->ec_query_busy) == 0) {
+	CTR0(KTR_ACPI, "ec resume: event pending");
+	EcQueueQuery(sc);
+    }
 }
 
 static int
@@ -886,7 +914,6 @@ static UINT32
 EcGpeHandler(ACPI_HANDLE GpeDevice, UINT32 GpeNumber, void *Context)
 {
     struct acpi_ec_softc *sc = Context;
-    ACPI_STATUS		       Status;
     EC_STATUS		       EcStatus;
 
     KASSERT(Context != NULL, ("EcGpeHandler called with NULL"));
@@ -909,16 +936,28 @@ EcGpeHandler(ACPI_HANDLE GpeDevice, UINT32 GpeNumber, void *Context)
      */
     EcStatus = EC_GET_CSR(sc);
     if ((EcStatus & EC_EVENT_SCI) &&
-	atomic_load_acq_int(&sc->ec_query_busy) == 0 &&
-	atomic_fetchadd_int(&sc->ec_sci_pend, 1) == 0) {
-	CTR0(KTR_ACPI, "ec gpe queueing query handler");
-	Status = AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, Context);
-	if (ACPI_FAILURE(Status)) {
-	    printf("EcGpeHandler: queuing GPE query handler failed\n");
-	    atomic_store_rel_int(&sc->ec_sci_pend, 0);
-	}
-    }
+	atomic_load_acq_int(&sc->ec_query_busy) == 0)
+	EcQueueQuery(sc);
     return (ACPI_REENABLE_GPE);
+}
+
+/*
+ * Count an event and queue the query handler, unless it is already queued
+ * or running, in which case it runs once more for this event.
+ */
+static void
+EcQueueQuery(struct acpi_ec_softc *sc)
+{
+    ACPI_STATUS		Status;
+
+    if (atomic_fetchadd_int(&sc->ec_sci_pend, 1) != 0)
+	return;
+    CTR0(KTR_ACPI, "ec gpe queueing query handler");
+    Status = AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, sc);
+    if (ACPI_FAILURE(Status)) {
+	device_printf(sc->ec_dev, "queuing GPE query handler failed\n");
+	atomic_store_rel_int(&sc->ec_sci_pend, 0);
+    }
 }
 
 static ACPI_STATUS
