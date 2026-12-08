@@ -236,6 +236,7 @@ EcUnlock(struct acpi_ec_softc *sc)
 }
 
 static UINT32		EcGpeHandler(ACPI_HANDLE, UINT32, void *);
+static void		EcQueueQuery(struct acpi_ec_softc *sc);
 static ACPI_STATUS	EcSpaceSetup(ACPI_HANDLE Region, UINT32 Function,
 				void *Context, void **return_Context);
 static ACPI_STATUS	EcSpaceHandler(UINT32 Function,
@@ -655,6 +656,17 @@ acpi_ec_resume(device_t dev)
 	}
     }
     sc->ec_suspending = FALSE;
+
+    /*
+     * An event raised while the EC GPE was not handled, during sleep or
+     * the resume so far, may have lost its edge, and the EC may not raise
+     * another SCI for it.  Look for one now, as Linux does when it enables
+     * EC events again on resume.
+     */
+    if ((EC_GET_CSR(sc) & EC_EVENT_SCI) != 0) {
+	CTR0(KTR_ACPI, "ec resume: event pending");
+	EcQueueQuery(sc);
+    }
     return (0);
 }
 
@@ -855,7 +867,6 @@ static UINT32
 EcGpeHandler(ACPI_HANDLE GpeDevice, UINT32 GpeNumber, void *Context)
 {
     struct acpi_ec_softc *sc = Context;
-    ACPI_STATUS		       Status;
     EC_STATUS		       EcStatus;
 
     KASSERT(Context != NULL, ("EcGpeHandler called with NULL"));
@@ -878,16 +889,28 @@ EcGpeHandler(ACPI_HANDLE GpeDevice, UINT32 GpeNumber, void *Context)
      */
     EcStatus = EC_GET_CSR(sc);
     if ((EcStatus & EC_EVENT_SCI) &&
-	atomic_load_acq_int(&sc->ec_query_busy) == 0 &&
-	atomic_fetchadd_int(&sc->ec_sci_pend, 1) == 0) {
-	CTR0(KTR_ACPI, "ec gpe queueing query handler");
-	Status = AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, Context);
-	if (ACPI_FAILURE(Status)) {
-	    printf("EcGpeHandler: queuing GPE query handler failed\n");
-	    atomic_store_rel_int(&sc->ec_sci_pend, 0);
-	}
-    }
+	atomic_load_acq_int(&sc->ec_query_busy) == 0)
+	EcQueueQuery(sc);
     return (ACPI_REENABLE_GPE);
+}
+
+/*
+ * Count an event and queue the query handler, unless it is already queued
+ * or running, in which case it runs once more for this event.
+ */
+static void
+EcQueueQuery(struct acpi_ec_softc *sc)
+{
+    ACPI_STATUS		Status;
+
+    if (atomic_fetchadd_int(&sc->ec_sci_pend, 1) != 0)
+	return;
+    CTR0(KTR_ACPI, "ec gpe queueing query handler");
+    Status = AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, sc);
+    if (ACPI_FAILURE(Status)) {
+	device_printf(sc->ec_dev, "queuing GPE query handler failed\n");
+	atomic_store_rel_int(&sc->ec_sci_pend, 0);
+    }
 }
 
 static ACPI_STATUS
